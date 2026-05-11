@@ -333,6 +333,7 @@ public class ConfigCacheService {
         // If data is non-existent.
         if (0 == lockResult) {
             DUMP_LOG.info("[remove-ok] {} not exist.", groupKey);
+            NotifyCenter.publishEvent(new LocalDataChangeEvent(groupKey));
             return true;
         }
         
@@ -368,10 +369,15 @@ public class ConfigCacheService {
     public static boolean removeBeta(String dataId, String group, String tenant) {
         final String groupKey = GroupKey2.getKey(dataId, group, tenant);
         final int lockResult = tryWriteLock(groupKey);
-        
+
         // If data is non-existent.
         if (0 == lockResult) {
             DUMP_LOG.info("[remove-ok] {} not exist.", groupKey);
+            // 本地没有缓存时无法还原 beta IP 列表，因此无法只唤醒 beta 客户端。
+            // 这里发布 beta 事件以保持事件语义正确；当前长轮询和 RPC 通知不会消费
+            // betaIps，可能唤醒同一个 groupKey 下的所有订阅者。客户端随后会重新查询
+            // 数据库，非 beta 客户端读取正式配置，原 beta 客户端在删除后也回到正式配置。
+            NotifyCenter.publishEvent(new LocalDataChangeEvent(groupKey, true, null));
             return true;
         }
         
@@ -410,6 +416,7 @@ public class ConfigCacheService {
         // If data is non-existent.
         if (0 == lockResult) {
             DUMP_LOG.info("[remove-ok] {} not exist.", groupKey);
+            NotifyCenter.publishEvent(new LocalDataChangeEvent(groupKey, tag));
             return true;
         }
         
@@ -762,4 +769,3 @@ public class ConfigCacheService {
         return lockResult;
     }
 }
-

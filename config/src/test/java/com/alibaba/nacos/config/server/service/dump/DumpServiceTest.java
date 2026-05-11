@@ -95,14 +95,10 @@ public class DumpServiceTest {
     MockedStatic<PropertyUtil> propertyUtilMockedStatic;
     
     private DumpService dumpService;
-    
+
     @Mock
     private TaskManager dumpTaskMgr;
-    
-    private static final String BETA_TABLE_NAME = "config_info_beta";
-    
-    private static final String TAG_TABLE_NAME = "config_info_tag";
-    
+
     @Before
     public void setUp() {
         envUtilMockedStatic = Mockito.mockStatic(EnvUtil.class);
@@ -160,59 +156,49 @@ public class DumpServiceTest {
     
     @Test
     public void dumpOperate() throws Throwable {
+        // 验证“启动不做全量 dump”的行为：启动阶段只允许加载聚合配置元数据、
+        // 调度增量变更扫描任务和历史清理任务。DumpAll、DumpAllBeta、DumpAllTag
+        // 不应被调度，config_info/config_info_beta/config_info_tag 也不应在启动时
+        // 被全表扫描配置内容。
         configExecutorMocked.when(
                 () -> ConfigExecutor.scheduleConfigTask(any(Runnable.class), anyInt(), anyInt(), any(TimeUnit.class)))
                 .thenAnswer(invocation -> null);
         configExecutorMocked.when(
                 () -> ConfigExecutor.scheduleConfigChangeTask(any(Runnable.class), anyInt(), any(TimeUnit.class)))
                 .thenAnswer(invocation -> null);
-        Mockito.when(namespacePersistService.isExistTable(BETA_TABLE_NAME)).thenReturn(true);
-        Mockito.when(namespacePersistService.isExistTable(TAG_TABLE_NAME)).thenReturn(true);
+        envUtilMockedStatic.when(() -> EnvUtil.getStandaloneMode()).thenReturn(false);
         ConfigInfoChanged hasDatum = new ConfigInfoChanged();
         hasDatum.setDataId("hasDatumdataId1");
         hasDatum.setTenant("tenant1");
         hasDatum.setGroup("group1");
-        ConfigInfoChanged noDatum = new ConfigInfoChanged();
-        noDatum.setDataId("dataId1");
-        noDatum.setTenant("tenant1");
-        noDatum.setGroup("group1");
-        List<ConfigInfoChanged> configList = configInfoAggrPersistService.findAllAggrGroup();
+        List<ConfigInfoChanged> configList = new ArrayList<>();
         configList.add(hasDatum);
-        configList.add(noDatum);
         Mockito.when(configInfoAggrPersistService.findAllAggrGroup()).thenReturn(configList);
         List<List<ConfigInfoChanged>> result = new ArrayList<>();
         result.add(Arrays.asList(hasDatum));
-        result.add(Arrays.asList(noDatum));
         Mockito.when(mergeDatumService.splitList(anyList(), anyInt())).thenReturn(result);
         Mockito.doNothing().when(mergeDatumService).executeConfigsMerge(anyList());
-        Mockito.when(configInfoPersistService.findConfigMaxId()).thenReturn(300L);
         dumpService.dumpOperate();
-        
-        // expect dump
-        Mockito.verify(configInfoPersistService, times(1)).findAllConfigInfoFragment(0, 100, true);
-        Mockito.verify(configInfoPersistService, times(1)).findConfigMaxId();
-        Mockito.verify(configInfoBetaPersistService, times(1)).configInfoBetaCount();
-        Mockito.verify(configInfoTagPersistService, times(1)).configInfoTagCount();
-        
-        Mockito.verify(mergeDatumService, times(2)).executeConfigsMerge(anyList());
-        
-        // expect dump formal,beta,tag,history clear,config change task to be scheduled.
-        // expect config clear history task be scheduled.
+
+        // 启动阶段不能通过全量 dump 访问正式、beta、tag 配置内容表。
+        Mockito.verify(configInfoPersistService, Mockito.never()).findAllConfigInfoFragment(anyInt(), anyInt(),
+                Mockito.anyBoolean());
+        Mockito.verify(configInfoPersistService, Mockito.never()).findConfigMaxId();
+        Mockito.verify(configInfoBetaPersistService, Mockito.never()).configInfoBetaCount();
+        Mockito.verify(configInfoTagPersistService, Mockito.never()).configInfoTagCount();
+
+        // 聚合配置元数据仍会加载，用于保障聚合合并能力；该表体量较小，是保留项。
+        Mockito.verify(mergeDatumService, times(1)).executeConfigsMerge(anyList());
+
+        // 全量 dump 任务不应再被调度。
         configExecutorMocked.verify(
-                () -> ConfigExecutor.scheduleConfigTask(any(DumpService.DumpAllProcessorRunner.class), anyLong(),
-                        anyLong(), eq(TimeUnit.MINUTES)), times(1));
-        configExecutorMocked.verify(
-                () -> ConfigExecutor.scheduleConfigTask(any(DumpService.DumpAllBetaProcessorRunner.class), anyLong(),
-                        anyLong(), eq(TimeUnit.MINUTES)), times(1));
-        configExecutorMocked.verify(
-                () -> ConfigExecutor.scheduleConfigTask(any(DumpService.DumpAllTagProcessorRunner.class), anyLong(),
-                        anyLong(), eq(TimeUnit.MINUTES)), times(1));
+                () -> ConfigExecutor.scheduleConfigTask(any(Runnable.class), anyLong(), anyLong(),
+                        eq(TimeUnit.MINUTES)), times(1)); // 仅保留 ConfigHistoryClear
+
+        // 本地缓存刷新只依赖增量变更扫描任务兜底。
         configExecutorMocked.verify(
                 () -> ConfigExecutor.scheduleConfigChangeTask(any(DumpChangeConfigWorker.class), anyLong(),
                         eq(TimeUnit.MILLISECONDS)), times(1));
-        configExecutorMocked.verify(
-                () -> ConfigExecutor.scheduleConfigTask(any(DumpService.ConfigHistoryClear.class), anyLong(), anyLong(),
-                        eq(TimeUnit.MINUTES)), times(1));
     }
     
     @Test

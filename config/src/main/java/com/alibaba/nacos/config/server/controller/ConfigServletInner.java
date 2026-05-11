@@ -25,11 +25,8 @@ import com.alibaba.nacos.common.utils.Pair;
 import com.alibaba.nacos.common.utils.StringUtils;
 import com.alibaba.nacos.config.server.constant.Constants;
 import com.alibaba.nacos.config.server.enums.FileTypeEnum;
-import com.alibaba.nacos.config.server.model.CacheItem;
-import com.alibaba.nacos.config.server.model.ConfigCache;
-import com.alibaba.nacos.config.server.service.ConfigCacheService;
+import com.alibaba.nacos.config.server.service.ConfigDbFallbackService;
 import com.alibaba.nacos.config.server.service.LongPollingService;
-import com.alibaba.nacos.config.server.service.dump.disk.ConfigDiskServiceFactory;
 import com.alibaba.nacos.config.server.service.trace.ConfigTraceService;
 import com.alibaba.nacos.config.server.utils.GroupKey2;
 import com.alibaba.nacos.config.server.utils.LogUtil;
@@ -52,8 +49,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
-import static com.alibaba.nacos.config.server.constant.Constants.ENCODE_UTF8;
-import static com.alibaba.nacos.config.server.utils.LogUtil.PULL_LOG;
 
 /**
  * ConfigServlet inner for aop.
@@ -62,44 +57,46 @@ import static com.alibaba.nacos.config.server.utils.LogUtil.PULL_LOG;
  */
 @Service
 public class ConfigServletInner {
-    
-    private static final int TRY_GET_LOCK_TIMES = 9;
-    
+
     private static final int START_LONG_POLLING_VERSION_NUM = 204;
-    
+
     private static final Logger LOGGER = LoggerFactory.getLogger(ConfigServletInner.class);
-    
+
     private final LongPollingService longPollingService;
-    
-    public ConfigServletInner(LongPollingService longPollingService) {
+
+    private final ConfigDbFallbackService configDbFallbackService;
+
+    public ConfigServletInner(LongPollingService longPollingService, ConfigDbFallbackService configDbFallbackService) {
         this.longPollingService = longPollingService;
+        this.configDbFallbackService = configDbFallbackService;
     }
-    
+
     /**
      * long polling the config.
      */
     public String doPollingConfig(HttpServletRequest request, HttpServletResponse response,
             Map<String, String> clientMd5Map, int probeRequestSize) throws IOException {
-        
+
         // Long polling.
         if (LongPollingService.isSupportLongPolling(request)) {
             longPollingService.addLongPollingClient(request, response, clientMd5Map, probeRequestSize);
             return HttpServletResponse.SC_OK + "";
         }
-        
+
         // Compatible with short polling logic.
-        List<String> changedGroups = MD5Util.compareMd5(request, response, clientMd5Map);
-        
+        List<String> changedGroups = configDbFallbackService.compareMd5(RequestUtil.getRemoteIp(request),
+                request.getHeader("Vipserver-Tag"), clientMd5Map);
+
         // Compatible with short polling result.
         String oldResult = MD5Util.compareMd5OldResult(changedGroups);
         String newResult = MD5Util.compareMd5ResultString(changedGroups);
-        
+
         String version = request.getHeader(Constants.CLIENT_VERSION_HEADER);
         if (version == null) {
             version = "2.0.0";
         }
         int versionNum = Protocol.getVersionNumber(version);
-        
+
         // Before 2.0.4 version, return value is put into header.
         if (versionNum < START_LONG_POLLING_VERSION_NUM) {
             response.addHeader(Constants.PROBE_MODIFY_RESPONSE, oldResult);
@@ -107,7 +104,7 @@ public class ConfigServletInner {
         } else {
             request.setAttribute("content", newResult);
         }
-        
+
         // Disable cache.
         response.setHeader("Pragma", "no-cache");
         response.setDateHeader("Expires", 0);
@@ -115,7 +112,7 @@ public class ConfigServletInner {
         response.setStatus(HttpServletResponse.SC_OK);
         return HttpServletResponse.SC_OK + "";
     }
-    
+
     /**
      * Execute to get config [API V1].
      */
@@ -123,137 +120,91 @@ public class ConfigServletInner {
             String tenant, String tag, String isNotify, String clientIp) throws IOException, ServletException {
         return doGetConfig(request, response, dataId, group, tenant, tag, isNotify, clientIp, false);
     }
-    
+
     /**
      * Execute to get config [API V1] or [API V2].
+     *
+     * <p>读取链路直接查询数据库，避免监听链路使用数据库 md5，而读取链路返回
+     * 本地旧内容，导致客户端在“已变更通知”和“拉取旧内容”之间反复循环。
+     * 本地缓存和磁盘快照仍由 {@code DumpProcessor} 维护，用于触发
+     * {@code LocalDataChangeEvent} 唤醒长轮询客户端，但不再参与读取判定。
      */
     public String doGetConfig(HttpServletRequest request, HttpServletResponse response, String dataId, String group,
             String tenant, String tag, String isNotify, String clientIp, boolean isV2) throws IOException {
-        
+
         boolean notify = StringUtils.isNotBlank(isNotify) && Boolean.parseBoolean(isNotify);
-        
-        String acceptCharset = ENCODE_UTF8;
-        
+
         if (isV2) {
             response.setHeader(HttpHeaderConsts.CONTENT_TYPE, MediaType.APPLICATION_JSON);
         }
-        
+
         final String groupKey = GroupKey2.getKey(dataId, group, tenant);
         String autoTag = request.getHeader(com.alibaba.nacos.api.common.Constants.VIPSERVER_TAG);
-        
         String requestIpApp = RequestUtil.getAppName(request);
-        int lockResult = ConfigCacheService.tryConfigReadLock(groupKey);
-        CacheItem cacheItem = ConfigCacheService.getContentCache(groupKey);
-        
         final String requestIp = RequestUtil.getRemoteIp(request);
-        if (lockResult > 0 && cacheItem != null) {
-            try {
-                long lastModified;
-                boolean isBeta =
-                        cacheItem.isBeta() && cacheItem.getConfigCacheBeta() != null && cacheItem.getIps4Beta() != null
-                                && cacheItem.getIps4Beta().contains(clientIp);
-                
-                final String configType =
-                        (null != cacheItem.getType()) ? cacheItem.getType() : FileTypeEnum.TEXT.getFileType();
-                response.setHeader(com.alibaba.nacos.api.common.Constants.CONFIG_TYPE, configType);
-                FileTypeEnum fileTypeEnum = FileTypeEnum.getFileTypeEnumByFileExtensionOrFileType(configType);
-                String contentTypeHeader = fileTypeEnum.getContentType();
-                response.setHeader(HttpHeaderConsts.CONTENT_TYPE,
-                        isV2 ? MediaType.APPLICATION_JSON : contentTypeHeader);
-                String pullEvent;
-                String content;
-                String md5;
-                String encryptedDataKey;
-                if (isBeta) {
-                    ConfigCache configCacheBeta = cacheItem.getConfigCacheBeta();
-                    pullEvent = ConfigTraceService.PULL_EVENT_BETA;
-                    md5 = configCacheBeta.getMd5(acceptCharset);
-                    lastModified = configCacheBeta.getLastModifiedTs();
-                    encryptedDataKey = configCacheBeta.getEncryptedDataKey();
-                    content = ConfigDiskServiceFactory.getInstance().getBetaContent(dataId, group, tenant);
-                    response.setHeader("isBeta", "true");
-                } else {
-                    if (StringUtils.isBlank(tag)) {
-                        if (isUseTag(cacheItem, autoTag)) {
-                            
-                            ConfigCache configCacheTag = cacheItem.getConfigCacheTags().get(autoTag);
-                            md5 = configCacheTag.getMd5(acceptCharset);
-                            lastModified = configCacheTag.getLastModifiedTs();
-                            encryptedDataKey = configCacheTag.getEncryptedDataKey();
-                            content = ConfigDiskServiceFactory.getInstance()
-                                    .getTagContent(dataId, group, tenant, autoTag);
-                            pullEvent = ConfigTraceService.PULL_EVENT_TAG + "-" + autoTag;
-                            response.setHeader(com.alibaba.nacos.api.common.Constants.VIPSERVER_TAG,
-                                    URLEncoder.encode(autoTag, StandardCharsets.UTF_8.displayName()));
-                        } else {
-                            pullEvent = ConfigTraceService.PULL_EVENT;
-                            md5 = cacheItem.getConfigCache().getMd5(acceptCharset);
-                            lastModified = cacheItem.getConfigCache().getLastModifiedTs();
-                            encryptedDataKey = cacheItem.getConfigCache().getEncryptedDataKey();
-                            content = ConfigDiskServiceFactory.getInstance().getContent(dataId, group, tenant);
-                        }
-                    } else {
-                        md5 = cacheItem.getTagMd5(tag, acceptCharset);
-                        lastModified = cacheItem.getTagLastModified(tag);
-                        encryptedDataKey = cacheItem.getTagEncryptedDataKey(tag);
-                        
-                        content = ConfigDiskServiceFactory.getInstance().getTagContent(dataId, group, tenant, tag);
-                        pullEvent = ConfigTraceService.PULL_EVENT_TAG + "-" + tag;
-                    }
-                }
-                
-                if (content == null) {
-                    ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, -1, pullEvent,
-                            ConfigTraceService.PULL_TYPE_NOTFOUND, -1, requestIp, notify, "http");
-                    return get404Result(response, isV2);
-                    
-                }
-                response.setHeader(Constants.CONTENT_MD5, md5);
-                
-                // Disable cache.
-                response.setHeader("Pragma", "no-cache");
-                response.setDateHeader("Expires", 0);
-                response.setHeader("Cache-Control", "no-cache,no-store");
-                response.setDateHeader("Last-Modified", lastModified);
-                if (encryptedDataKey != null) {
-                    response.setHeader("Encrypted-Data-Key", encryptedDataKey);
-                }
-                PrintWriter out;
-                Pair<String, String> pair = EncryptionHandler.decryptHandler(dataId, encryptedDataKey, content);
-                String decryptContent = pair.getSecond();
-                out = response.getWriter();
-                if (isV2) {
-                    out.print(JacksonUtils.toJson(Result.success(decryptContent)));
-                } else {
-                    out.print(decryptContent);
-                }
-                
-                out.flush();
-                out.close();
-                
-                LogUtil.PULL_CHECK_LOG.warn("{}|{}|{}|{}", groupKey, requestIp, md5, TimeUtils.getCurrentTimeStr());
-                
-                final long delayed = notify ? -1 : System.currentTimeMillis() - lastModified;
-                ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, lastModified, pullEvent,
-                        ConfigTraceService.PULL_TYPE_OK, delayed, clientIp, notify, "http");
-            } finally {
-                ConfigCacheService.releaseReadLock(groupKey);
-            }
-        } else if (lockResult == 0 || cacheItem == null) {
-            
+
+        return getConfigFromDb(response, dataId, group, tenant, tag, autoTag, clientIp, requestIpApp, requestIp, notify,
+                isV2, groupKey);
+    }
+
+    private String getConfigFromDb(HttpServletResponse response, String dataId, String group, String tenant, String tag,
+            String autoTag, String clientIp, String requestIpApp, String requestIp, boolean notify, boolean isV2,
+            String groupKey) throws IOException {
+        ConfigDbFallbackService.DbConfig dbConfig = configDbFallbackService.findConfig(dataId, group, tenant, tag,
+                autoTag, clientIp);
+        if (dbConfig == null || dbConfig.getContent() == null) {
             ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, -1, ConfigTraceService.PULL_EVENT,
                     ConfigTraceService.PULL_TYPE_NOTFOUND, -1, requestIp, notify, "http");
             return get404Result(response, isV2);
-            
-        } else {
-            
-            PULL_LOG.info("[client-get] clientIp={}, {}, get data during dump", clientIp, groupKey);
-            return get409Result(response, isV2);
         }
-        
+        return writeConfigFromDb(response, dataId, group, tenant, tag, requestIpApp, requestIp, notify, isV2, groupKey,
+                dbConfig, clientIp);
+    }
+
+    private String writeConfigFromDb(HttpServletResponse response, String dataId, String group, String tenant, String tag,
+            String requestIpApp, String requestIp, boolean notify, boolean isV2, String groupKey,
+            ConfigDbFallbackService.DbConfig dbConfig, String clientIp) throws IOException {
+
+        String configType = StringUtils.isBlank(dbConfig.getType()) ? FileTypeEnum.TEXT.getFileType()
+                : dbConfig.getType();
+        response.setHeader(com.alibaba.nacos.api.common.Constants.CONFIG_TYPE, configType);
+        FileTypeEnum fileTypeEnum = FileTypeEnum.getFileTypeEnumByFileExtensionOrFileType(configType);
+        response.setHeader(HttpHeaderConsts.CONTENT_TYPE,
+                isV2 ? MediaType.APPLICATION_JSON : fileTypeEnum.getContentType());
+        response.setHeader(Constants.CONTENT_MD5, dbConfig.getMd5());
+        response.setHeader("Pragma", "no-cache");
+        response.setDateHeader("Expires", 0);
+        response.setHeader("Cache-Control", "no-cache,no-store");
+        response.setDateHeader("Last-Modified", dbConfig.getLastModified());
+        if (dbConfig.getEncryptedDataKey() != null) {
+            response.setHeader("Encrypted-Data-Key", dbConfig.getEncryptedDataKey());
+        }
+        if (dbConfig.isBeta()) {
+            response.setHeader("isBeta", "true");
+        } else if (StringUtils.isBlank(tag) && StringUtils.isNotBlank(dbConfig.getTag())) {
+            response.setHeader(com.alibaba.nacos.api.common.Constants.VIPSERVER_TAG,
+                    URLEncoder.encode(dbConfig.getTag(), StandardCharsets.UTF_8.displayName()));
+        }
+
+        Pair<String, String> pair = EncryptionHandler.decryptHandler(dataId, dbConfig.getEncryptedDataKey(),
+                dbConfig.getContent());
+        PrintWriter out = response.getWriter();
+        if (isV2) {
+            out.print(JacksonUtils.toJson(Result.success(pair.getSecond())));
+        } else {
+            out.print(pair.getSecond());
+        }
+        out.flush();
+        out.close();
+
+        LogUtil.PULL_CHECK_LOG.warn("{}|{}|{}|{}", groupKey, requestIp, dbConfig.getMd5(),
+                TimeUtils.getCurrentTimeStr());
+        final long delayed = notify ? -1 : System.currentTimeMillis() - dbConfig.getLastModified();
+        ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, dbConfig.getLastModified(),
+                dbConfig.getPullEvent(), ConfigTraceService.PULL_TYPE_OK, delayed, clientIp, notify, "http");
         return HttpServletResponse.SC_OK + "";
     }
-    
+
     private String get404Result(HttpServletResponse response, boolean isV2) throws IOException {
         response.setStatus(HttpServletResponse.SC_NOT_FOUND);
         PrintWriter writer = response.getWriter();
@@ -264,22 +215,5 @@ public class ConfigServletInner {
         }
         return HttpServletResponse.SC_NOT_FOUND + "";
     }
-    
-    private String get409Result(HttpServletResponse response, boolean isV2) throws IOException {
-        response.setStatus(HttpServletResponse.SC_CONFLICT);
-        PrintWriter writer = response.getWriter();
-        if (isV2) {
-            writer.println(JacksonUtils.toJson(Result.failure(ErrorCode.RESOURCE_CONFLICT,
-                    "requested file is being modified, please try later.")));
-        } else {
-            writer.println("requested file is being modified, please try later.");
-        }
-        return HttpServletResponse.SC_CONFLICT + "";
-    }
-    
-    private static boolean isUseTag(CacheItem cacheItem, String tag) {
-        return cacheItem != null && cacheItem.getConfigCacheTags() != null && cacheItem.getConfigCacheTags()
-                .containsKey(tag);
-    }
-    
+
 }

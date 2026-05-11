@@ -33,6 +33,7 @@ import com.alibaba.nacos.config.server.utils.RequestUtil;
 import com.alibaba.nacos.plugin.control.ControlManagerCenter;
 import com.alibaba.nacos.plugin.control.connection.request.ConnectionCheckRequest;
 import com.alibaba.nacos.plugin.control.connection.response.ConnectionCheckResponse;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import javax.servlet.AsyncContext;
@@ -61,20 +62,27 @@ import static com.alibaba.nacos.config.server.utils.LogUtil.PULL_LOG;
  */
 @Service
 public class LongPollingService {
-    
+
     private static final int SAMPLE_PERIOD = 100;
-    
+
     private static final int SAMPLE_TIMES = 3;
-    
+
     private static final String TRUE_STR = "true";
-    
+
     private Map<String, Long> retainIps = new ConcurrentHashMap<>();
-    
+
+    /**
+     * 长轮询 md5 比较每次都查询数据库，避免本地缓存缺失 beta/tag 时误判客户端状态.
+     * 该依赖是必需的，服务启动时会注册为 {@code @Service}。
+     */
+    @Autowired
+    private ConfigDbFallbackService configDbFallbackService;
+
     public SampleResult getSubscribleInfo(String dataId, String group, String tenant) {
         String groupKey = GroupKey.getKeyTenant(dataId, group, tenant);
         SampleResult sampleResult = new SampleResult();
         Map<String, String> lisentersGroupkeyStatus = new HashMap<>(50);
-        
+
         for (ClientLongPolling clientLongPolling : allSubs) {
             if (clientLongPolling.clientMd5Map.containsKey(groupKey)) {
                 lisentersGroupkeyStatus.put(clientLongPolling.ip, clientLongPolling.clientMd5Map.get(groupKey));
@@ -83,11 +91,11 @@ public class LongPollingService {
         sampleResult.setLisentersGroupkeyStatus(lisentersGroupkeyStatus);
         return sampleResult;
     }
-    
+
     public SampleResult getSubscribleInfoByIp(String clientIp) {
         SampleResult sampleResult = new SampleResult();
         Map<String, String> lisentersGroupkeyStatus = new HashMap<>(50);
-        
+
         for (ClientLongPolling clientLongPolling : allSubs) {
             if (clientLongPolling.ip.equals(clientIp)) {
                 // One ip can have multiple listener.
@@ -99,7 +107,7 @@ public class LongPollingService {
         sampleResult.setLisentersGroupkeyStatus(lisentersGroupkeyStatus);
         return sampleResult;
     }
-    
+
     /**
      * Aggregate the sampling IP and monitoring configuration information in the sampling results. There is no problem
      * for the merging strategy to cover the previous one with the latter.
@@ -119,7 +127,7 @@ public class LongPollingService {
         mergeResult.setLisentersGroupkeyStatus(lisentersGroupkeyStatus);
         return mergeResult;
     }
-    
+
     public SampleResult getCollectSubscribleInfo(String dataId, String group, String tenant) {
         List<SampleResult> sampleResultLst = new ArrayList<>(50);
         for (int i = 0; i < SAMPLE_TIMES; i++) {
@@ -135,10 +143,10 @@ public class LongPollingService {
                 }
             }
         }
-        
+
         return mergeSampleResult(sampleResultLst);
     }
-    
+
     public SampleResult getCollectSubscribleInfoByIp(String ip) {
         SampleResult sampleResult = new SampleResult();
         sampleResult.setLisentersGroupkeyStatus(new HashMap<String, String>(50));
@@ -160,7 +168,7 @@ public class LongPollingService {
         }
         return sampleResult;
     }
-    
+
     /**
      * Add LongPollingClient.
      *
@@ -171,11 +179,11 @@ public class LongPollingService {
      */
     public void addLongPollingClient(HttpServletRequest req, HttpServletResponse rsp, Map<String, String> clientMd5Map,
             int probeRequestSize) {
-        
+
         String noHangUpFlag = req.getHeader(LongPollingService.LONG_POLLING_NO_HANG_UP_HEADER);
-        
+
         long start = System.currentTimeMillis();
-        List<String> changedGroups = MD5Util.compareMd5(req, rsp, clientMd5Map);
+        List<String> changedGroups = compareMd5(req, clientMd5Map);
         if (changedGroups.size() > 0) {
             generateResponse(req, rsp, changedGroups);
             LogUtil.CLIENT_LOG.info("{}|{}|{}|{}|{}|{}|{}", System.currentTimeMillis() - start, "instant",
@@ -188,7 +196,7 @@ public class LongPollingService {
                     changedGroups.size());
             return;
         }
-        
+
         // Must be called by http thread, or send response.
         final AsyncContext asyncContext = req.startAsync();
         // AsyncContext.setTimeout() is incorrect, Control by oneself
@@ -201,19 +209,19 @@ public class LongPollingService {
                     1000L + new Random().nextInt(2000), TimeUnit.MILLISECONDS);
             return;
         }
-        
+
         String appName = req.getHeader(RequestUtil.CLIENT_APPNAME_HEADER);
         String tag = req.getHeader("Vipserver-Tag");
         int delayTime = SwitchService.getSwitchInteger(SwitchService.FIXED_DELAY_TIME, 500);
         int minLongPoolingTimeout = SwitchService.getSwitchInteger("MIN_LONG_POOLING_TIMEOUT", 10000);
-        
+
         // Add delay time for LoadBalance, and one response is returned 500 ms in advance to avoid client timeout.
         String requestLongPollingTimeOut = req.getHeader(LongPollingService.LONG_POLLING_HEADER);
         long timeout = Math.max(minLongPoolingTimeout, Long.parseLong(requestLongPollingTimeOut) - delayTime);
         ConfigExecutor.executeLongPolling(
                 new ClientLongPolling(asyncContext, clientMd5Map, ip, probeRequestSize, timeout, appName, tag));
     }
-    
+
     private ConnectionCheckResponse checkLimit(HttpServletRequest httpServletRequest) {
         String ip = RequestUtil.getRemoteIp(httpServletRequest);
         String appName = httpServletRequest.getHeader(RequestUtil.CLIENT_APPNAME_HEADER);
@@ -222,63 +230,64 @@ public class LongPollingService {
                 .check(connectionCheckRequest);
         return checkResponse;
     }
-    
+
     public static boolean isSupportLongPolling(HttpServletRequest req) {
         return null != req.getHeader(LONG_POLLING_HEADER);
     }
-    
+
     @SuppressWarnings("PMD.ThreadPoolCreationRule")
     public LongPollingService() {
         allSubs = new ConcurrentLinkedQueue<>();
-        
+
         ConfigExecutor.scheduleLongPolling(new StatTask(), 0L, 10L, TimeUnit.SECONDS);
-        
+
         // Register LocalDataChangeEvent to NotifyCenter.
         NotifyCenter.registerToPublisher(LocalDataChangeEvent.class, NotifyCenter.ringBufferSize);
-        
+
         // Register A Subscriber to subscribe LocalDataChangeEvent.
         NotifyCenter.registerSubscriber(new Subscriber() {
-            
+
             @Override
             public void onEvent(Event event) {
                 if (event instanceof LocalDataChangeEvent) {
                     LocalDataChangeEvent evt = (LocalDataChangeEvent) event;
-                    ConfigExecutor.executeLongPolling(new DataChangeTask(evt.groupKey, evt.isBeta, evt.betaIps));
+                    ConfigExecutor.executeLongPolling(new DataChangeTask(evt.groupKey, evt.isBeta, evt.betaIps,
+                            evt.tag));
                 }
-                
+
             }
-            
+
             @Override
             public Class<? extends Event> subscribeType() {
                 return LocalDataChangeEvent.class;
             }
         });
-        
+
     }
-    
+
     public static final String LONG_POLLING_HEADER = "Long-Pulling-Timeout";
-    
+
     public static final String LONG_POLLING_NO_HANG_UP_HEADER = "Long-Pulling-Timeout-No-Hangup";
-    
+
     /**
      * ClientLongPolling subscibers.
      */
     final Queue<ClientLongPolling> allSubs;
-    
+
     class DataChangeTask implements Runnable {
-        
+
         @Override
         public void run() {
             try {
                 for (Iterator<ClientLongPolling> iter = allSubs.iterator(); iter.hasNext(); ) {
                     ClientLongPolling clientSub = iter.next();
                     if (clientSub.clientMd5Map.containsKey(groupKey)) {
-                        
+
                         // If published tag is not in the tag list, then it skipped.
                         if (StringUtils.isNotBlank(tag) && !tag.equals(clientSub.tag)) {
                             continue;
                         }
-                        
+
                         getRetainIps().put(clientSub.ip, System.currentTimeMillis());
                         iter.remove(); // Delete subscribers' relationships.
                         LogUtil.CLIENT_LOG.info("{}|{}|{}|{}|{}|{}|{}", (System.currentTimeMillis() - changeTime),
@@ -288,95 +297,95 @@ public class LongPollingService {
                         clientSub.sendResponse(Collections.singletonList(groupKey));
                     }
                 }
-                
+
             } catch (Throwable t) {
                 LogUtil.DEFAULT_LOG.error("data change error: {}", ExceptionUtil.getStackTrace(t));
             }
         }
-        
+
         DataChangeTask(String groupKey, boolean isBeta, List<String> betaIps) {
             this(groupKey, isBeta, betaIps, null);
         }
-        
+
         DataChangeTask(String groupKey, boolean isBeta, List<String> betaIps, String tag) {
             this.groupKey = groupKey;
             this.isBeta = isBeta;
             this.betaIps = betaIps;
             this.tag = tag;
         }
-        
+
         final String groupKey;
-        
+
         final long changeTime = System.currentTimeMillis();
-        
+
         final boolean isBeta;
-        
+
         final List<String> betaIps;
-        
+
         final String tag;
     }
-    
+
     class StatTask implements Runnable {
-        
+
         @Override
         public void run() {
             MEMORY_LOG.info("[long-pulling] client count " + allSubs.size());
             MetricsMonitor.getLongPollingMonitor().set(allSubs.size());
         }
     }
-    
+
     public class ClientLongPolling implements Runnable {
-        
+
         @Override
         public void run() {
             asyncTimeoutFuture = ConfigExecutor.scheduleLongPolling(() -> {
                 try {
                     getRetainIps().put(ClientLongPolling.this.ip, System.currentTimeMillis());
-                    
+
                     // Delete subscriber's relations.
                     boolean removeFlag = allSubs.remove(ClientLongPolling.this);
-                    
+
                     if (removeFlag) {
-                        
+
                         LogUtil.CLIENT_LOG.info("{}|{}|{}|{}|{}|{}", (System.currentTimeMillis() - createTime),
                                 "timeout", RequestUtil.getRemoteIp((HttpServletRequest) asyncContext.getRequest()),
                                 "polling", clientMd5Map.size(), probeRequestSize);
                         sendResponse(null);
-                        
+
                     } else {
                         LogUtil.DEFAULT_LOG.warn("client subsciber's relations delete fail.");
                     }
                 } catch (Throwable t) {
                     LogUtil.DEFAULT_LOG.error("long polling error:" + t.getMessage(), t.getCause());
                 }
-                
+
             }, timeoutTime, TimeUnit.MILLISECONDS);
-            
+
             allSubs.add(this);
         }
-        
+
         void sendResponse(List<String> changedGroups) {
-            
+
             // Cancel time out task.
             if (null != asyncTimeoutFuture) {
                 asyncTimeoutFuture.cancel(false);
             }
             generateResponse(changedGroups);
         }
-        
+
         void generateResponse(List<String> changedGroups) {
-            
+
             if (null == changedGroups) {
                 // Tell web container to send http response.
                 asyncContext.complete();
                 return;
             }
-            
+
             HttpServletResponse response = (HttpServletResponse) asyncContext.getResponse();
-            
+
             try {
                 final String respString = MD5Util.compareMd5ResultString(changedGroups);
-                
+
                 // Disable cache.
                 response.setHeader("Pragma", "no-cache");
                 response.setDateHeader("Expires", 0);
@@ -389,7 +398,7 @@ public class LongPollingService {
                 asyncContext.complete();
             }
         }
-        
+
         ClientLongPolling(AsyncContext ac, Map<String, String> clientMd5Map, String ip, int probeRequestSize,
                 long timeoutTime, String appName, String tag) {
             this.asyncContext = ac;
@@ -401,25 +410,25 @@ public class LongPollingService {
             this.appName = appName;
             this.tag = tag;
         }
-        
+
         final AsyncContext asyncContext;
-        
+
         final Map<String, String> clientMd5Map;
-        
+
         final long createTime;
-        
+
         final String ip;
-        
+
         final String appName;
-        
+
         final String tag;
-        
+
         final int probeRequestSize;
-        
+
         final long timeoutTime;
-        
+
         Future<?> asyncTimeoutFuture;
-        
+
         @Override
         public String toString() {
             return "ClientLongPolling{" + "clientMd5Map=" + clientMd5Map + ", createTime=" + createTime + ", ip='" + ip
@@ -427,12 +436,12 @@ public class LongPollingService {
                     + probeRequestSize + ", timeoutTime=" + timeoutTime + '}';
         }
     }
-    
+
     void generateResponse(HttpServletRequest request, HttpServletResponse response, List<String> changedGroups) {
         if (null == changedGroups) {
             return;
         }
-        
+
         try {
             final String respString = MD5Util.compareMd5ResultString(changedGroups);
             // Disable cache.
@@ -445,11 +454,11 @@ public class LongPollingService {
             PULL_LOG.error(ex.toString(), ex);
         }
     }
-    
+
     void generate503Response(AsyncContext asyncContext, HttpServletResponse response, String message) {
-        
+
         try {
-            
+
             // Disable cache.
             response.setHeader("Pragma", "no-cache");
             response.setDateHeader("Expires", 0);
@@ -461,12 +470,20 @@ public class LongPollingService {
             PULL_LOG.error(ex.toString(), ex);
         }
     }
-    
+
     public Map<String, Long> getRetainIps() {
         return retainIps;
     }
-    
+
     public int getSubscriberCount() {
         return allSubs.size();
+    }
+
+    private List<String> compareMd5(HttpServletRequest req, Map<String, String> clientMd5Map) {
+        // 长轮询比较始终从数据库解析 md5。关闭周期性全量 dump 后，本地缓存不再是
+        // beta/tag 的完整视图，不能用 ConfigCacheService.getContentMd5 作为命中捷径。
+        // 这里也不能回退到 MD5Util.compareMd5，否则会重新引入监听和读取视图不一致。
+        return configDbFallbackService.compareMd5(RequestUtil.getRemoteIp(req), req.getHeader("Vipserver-Tag"),
+                clientMd5Map);
     }
 }

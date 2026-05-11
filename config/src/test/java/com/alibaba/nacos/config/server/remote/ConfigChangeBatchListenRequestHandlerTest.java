@@ -20,7 +20,7 @@ import com.alibaba.nacos.api.config.remote.request.ConfigBatchListenRequest;
 import com.alibaba.nacos.api.config.remote.response.ConfigChangeBatchListenResponse;
 import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.api.remote.request.RequestMeta;
-import com.alibaba.nacos.config.server.service.ConfigCacheService;
+import com.alibaba.nacos.config.server.service.ConfigDbFallbackService;
 import com.alibaba.nacos.config.server.utils.GroupKey2;
 import com.alibaba.nacos.core.utils.StringPool;
 import junit.framework.TestCase;
@@ -28,7 +28,6 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InjectMocks;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -56,17 +55,19 @@ public class ConfigChangeBatchListenRequestHandlerTest extends TestCase {
 
     @Test
     public void testHandle() {
-        MockedStatic<ConfigCacheService> configCacheServiceMockedStatic = Mockito.mockStatic(ConfigCacheService.class);
-        
+        // 注入数据库查询 mock，满足当前必需依赖。
+        // mock 默认对任意 groupKey 返回“非最新”，保持原测试意图不变。
+        ConfigDbFallbackService configDbFallbackService = Mockito.mock(ConfigDbFallbackService.class);
+        ReflectionTestUtils.setField(configQueryRequestHandler, "configDbFallbackService", configDbFallbackService);
+
         String dataId = "dataId";
         String group = "group";
         String tenant = "tenant";
         String groupKey = GroupKey2.getKey(dataId, group, tenant);
         groupKey = StringPool.get(groupKey);
-    
+
         final String groupKeyCopy = groupKey;
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(eq(groupKeyCopy), Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(configDbFallbackService.isUptodate(eq(groupKeyCopy), Mockito.any(), Mockito.any(), Mockito.any()))
                 .thenReturn(false);
         ConfigBatchListenRequest configChangeListenRequest = new ConfigBatchListenRequest();
         configChangeListenRequest.addConfigListenContext(group, dataId, tenant, " ");
@@ -83,8 +84,6 @@ public class ConfigChangeBatchListenRequestHandlerTest extends TestCase {
             assertTrue(hasChange);
         } catch (NacosException e) {
             e.printStackTrace();
-        } finally {
-            configCacheServiceMockedStatic.close();
         }
     }
 

@@ -23,9 +23,7 @@ import com.alibaba.nacos.api.remote.request.RequestMeta;
 import com.alibaba.nacos.api.remote.response.ResponseCode;
 import com.alibaba.nacos.auth.annotation.Secured;
 import com.alibaba.nacos.common.utils.StringUtils;
-import com.alibaba.nacos.config.server.model.CacheItem;
-import com.alibaba.nacos.config.server.service.ConfigCacheService;
-import com.alibaba.nacos.config.server.service.dump.disk.ConfigDiskServiceFactory;
+import com.alibaba.nacos.config.server.service.ConfigDbFallbackService;
 import com.alibaba.nacos.config.server.service.trace.ConfigTraceService;
 import com.alibaba.nacos.config.server.utils.GroupKey2;
 import com.alibaba.nacos.config.server.utils.LogUtil;
@@ -36,12 +34,12 @@ import com.alibaba.nacos.core.paramcheck.impl.ConfigRequestParamExtractor;
 import com.alibaba.nacos.core.remote.RequestHandler;
 import com.alibaba.nacos.plugin.auth.constant.ActionTypes;
 import com.alibaba.nacos.plugin.auth.constant.SignType;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.net.URLEncoder;
 
 import static com.alibaba.nacos.config.server.constant.Constants.ENCODE_UTF8;
-import static com.alibaba.nacos.config.server.utils.LogUtil.PULL_LOG;
 import static com.alibaba.nacos.config.server.utils.RequestUtil.CLIENT_APPNAME_HEADER;
 
 /**
@@ -52,127 +50,91 @@ import static com.alibaba.nacos.config.server.utils.RequestUtil.CLIENT_APPNAME_H
  */
 @Component
 public class ConfigQueryRequestHandler extends RequestHandler<ConfigQueryRequest, ConfigQueryResponse> {
-    
+
+    @Autowired
+    private ConfigDbFallbackService configDbFallbackService;
+
     public ConfigQueryRequestHandler() {
     }
-    
+
     @Override
     @TpsControl(pointName = "ConfigQuery")
     @Secured(action = ActionTypes.READ, signType = SignType.CONFIG)
     @ExtractorManager.Extractor(rpcExtractor = ConfigRequestParamExtractor.class)
     public ConfigQueryResponse handle(ConfigQueryRequest request, RequestMeta meta) throws NacosException {
-        
+
         try {
             return getContext(request, meta, request.isNotify());
         } catch (Exception e) {
             return ConfigQueryResponse.buildFailResponse(ResponseCode.FAIL.getCode(), e.getMessage());
         }
-        
+
     }
-    
+
     private ConfigQueryResponse getContext(ConfigQueryRequest configQueryRequest, RequestMeta meta, boolean notify)
             throws Exception {
+        // 读取链路直接查询数据库，原因如下：
+        // 1. 监听链路已经通过 ConfigDbFallbackService.compareMd5 获取数据库 md5。
+        // 2. 如果读取链路仍返回本地旧内容，客户端会拿到“数据库 md5 + 本地旧内容”，
+        //    下一次监听仍会被判定为变更，形成通知和拉取的循环。
+        // 3. 本地缓存和磁盘快照仍由 DumpProcessor 维护，用于唤醒长轮询客户端，
+        //    但不再作为读取结果的依据。
         String dataId = configQueryRequest.getDataId();
         String group = configQueryRequest.getGroup();
         String tenant = configQueryRequest.getTenant();
         String clientIp = meta.getClientIp();
         String tag = configQueryRequest.getTag();
-        
-        String groupKey = GroupKey2.getKey(configQueryRequest.getDataId(), configQueryRequest.getGroup(),
-                configQueryRequest.getTenant());
+        String groupKey = GroupKey2.getKey(dataId, group, tenant);
         String autoTag = configQueryRequest.getHeader(com.alibaba.nacos.api.common.Constants.VIPSERVER_TAG);
         String requestIpApp = meta.getLabels().get(CLIENT_APPNAME_HEADER);
-        String acceptCharset = ENCODE_UTF8;
-        
-        int lockResult = ConfigCacheService.tryConfigReadLock(groupKey);
-        String pullEvent = ConfigTraceService.PULL_EVENT;
-        String pullType = ConfigTraceService.PULL_TYPE_OK;
-        
-        ConfigQueryResponse response = new ConfigQueryResponse();
-        CacheItem cacheItem = ConfigCacheService.getContentCache(groupKey);
-        
-        if (lockResult > 0 && cacheItem != null) {
-            try {
-                long lastModified = 0L;
-                boolean isBeta = cacheItem.isBeta() && cacheItem.getIps4Beta() != null && cacheItem.getIps4Beta()
-                        .contains(clientIp) && cacheItem.getConfigCacheBeta() != null;
-                String configType = cacheItem.getType();
-                response.setContentType((null != configType) ? configType : "text");
-                
-                String content;
-                String md5;
-                String encryptedDataKey;
-                if (isBeta) {
-                    md5 = cacheItem.getConfigCacheBeta().getMd5(acceptCharset);
-                    lastModified = cacheItem.getConfigCacheBeta().getLastModifiedTs();
-                    content = ConfigDiskServiceFactory.getInstance().getBetaContent(dataId, group, tenant);
-                    pullEvent = ConfigTraceService.PULL_EVENT_BETA;
-                    encryptedDataKey = cacheItem.getConfigCacheBeta().getEncryptedDataKey();
-                    response.setBeta(true);
-                } else {
-                    if (StringUtils.isBlank(tag)) {
-                        if (isUseTag(cacheItem, autoTag)) {
-                            md5 = cacheItem.getTagMd5(autoTag, acceptCharset);
-                            lastModified = cacheItem.getTagLastModified(autoTag);
-                            encryptedDataKey = cacheItem.getTagEncryptedDataKey(autoTag);
-                            content = ConfigDiskServiceFactory.getInstance()
-                                    .getTagContent(dataId, group, tenant, autoTag);
-                            pullEvent = ConfigTraceService.PULL_EVENT_TAG + "-" + autoTag;
-                            response.setTag(URLEncoder.encode(autoTag, ENCODE_UTF8));
-                            
-                        } else {
-                            md5 = cacheItem.getConfigCache().getMd5(acceptCharset);
-                            lastModified = cacheItem.getConfigCache().getLastModifiedTs();
-                            encryptedDataKey = cacheItem.getConfigCache().getEncryptedDataKey();
-                            content = ConfigDiskServiceFactory.getInstance().getContent(dataId, group, tenant);
-                            pullEvent = ConfigTraceService.PULL_EVENT;
-                        }
-                    } else {
-                        md5 = cacheItem.getTagMd5(tag, acceptCharset);
-                        lastModified = cacheItem.getTagLastModified(tag);
-                        encryptedDataKey = cacheItem.getTagEncryptedDataKey(tag);
-                        content = ConfigDiskServiceFactory.getInstance().getTagContent(dataId, group, tenant, tag);
-                        response.setTag(tag);
-                        pullEvent = ConfigTraceService.PULL_EVENT_TAG + "-" + tag;
-                    }
-                }
-                
-                response.setMd5(md5);
-                response.setEncryptedDataKey(encryptedDataKey);
-                response.setContent(content);
-                response.setLastModified(lastModified);
-                if (content == null) {
-                    pullType = ConfigTraceService.PULL_TYPE_NOTFOUND;
-                    response.setErrorInfo(ConfigQueryResponse.CONFIG_NOT_FOUND, "config data not exist");
-                } else {
-                    response.setResultCode(ResponseCode.SUCCESS.getCode());
-                }
-                LogUtil.PULL_CHECK_LOG.warn("{}|{}|{}|{}", groupKey, clientIp, md5, TimeUtils.getCurrentTimeStr());
-                
-                final long delayed = notify ? -1 : System.currentTimeMillis() - lastModified;
-                ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, lastModified, pullEvent, pullType,
-                        delayed, clientIp, notify, "grpc");
-            } finally {
-                ConfigCacheService.releaseReadLock(groupKey);
+
+        return getConfigFromDb(dataId, group, tenant, tag, autoTag, clientIp, requestIpApp, notify, groupKey);
+    }
+
+    private ConfigQueryResponse getConfigFromDb(String dataId, String group, String tenant, String tag, String autoTag,
+            String clientIp, String requestIpApp, boolean notify, String groupKey) throws Exception {
+        ConfigDbFallbackService.DbConfig dbConfig = configDbFallbackService.findConfig(dataId, group, tenant, tag,
+                autoTag, clientIp);
+        if (dbConfig == null || dbConfig.getContent() == null) {
+            ConfigQueryResponse response = new ConfigQueryResponse();
+            // 保持原有 NOT_FOUND 响应语义：显式请求 tag 时，将 tag 带回响应，
+            // 便于客户端和 trace 日志确认本次缺失的是哪个 tag。
+            if (StringUtils.isNotBlank(tag)) {
+                response.setTag(tag);
             }
-        } else if (lockResult == 0 || cacheItem == null) {
-            
-            //CacheItem No longer exists. It is impossible to simply calculate the push delayed. Here, simply record it as - 1.
-            ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, -1, pullEvent,
+            ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, -1, ConfigTraceService.PULL_EVENT,
                     ConfigTraceService.PULL_TYPE_NOTFOUND, -1, clientIp, notify, "grpc");
             response.setErrorInfo(ConfigQueryResponse.CONFIG_NOT_FOUND, "config data not exist");
-            
-        } else {
-            PULL_LOG.info("[client-get] clientIp={}, {}, get data during dump", clientIp, groupKey);
-            response.setErrorInfo(ConfigQueryResponse.CONFIG_QUERY_CONFLICT,
-                    "requested file is being modified, please try later.");
+            return response;
         }
+        return buildConfigFromDbResponse(dataId, group, tenant, tag, clientIp, requestIpApp, notify, groupKey,
+                dbConfig);
+    }
+
+    private ConfigQueryResponse buildConfigFromDbResponse(String dataId, String group, String tenant, String tag,
+            String clientIp, String requestIpApp, boolean notify, String groupKey,
+            ConfigDbFallbackService.DbConfig dbConfig) throws Exception {
+        ConfigQueryResponse response = new ConfigQueryResponse();
+
+        response.setContentType(StringUtils.isBlank(dbConfig.getType()) ? "text" : dbConfig.getType());
+        response.setMd5(dbConfig.getMd5());
+        response.setEncryptedDataKey(dbConfig.getEncryptedDataKey());
+        response.setContent(dbConfig.getContent());
+        response.setLastModified(dbConfig.getLastModified());
+        if (dbConfig.isBeta()) {
+            response.setBeta(true);
+        } else if (StringUtils.isNotBlank(dbConfig.getTag())) {
+            response.setTag(StringUtils.isBlank(tag) ? URLEncoder.encode(dbConfig.getTag(), ENCODE_UTF8)
+                    : dbConfig.getTag());
+        }
+        response.setResultCode(ResponseCode.SUCCESS.getCode());
+        LogUtil.PULL_CHECK_LOG.warn("{}|{}|{}|{}", groupKey, clientIp, dbConfig.getMd5(),
+                TimeUtils.getCurrentTimeStr());
+
+        final long delayed = notify ? -1 : System.currentTimeMillis() - dbConfig.getLastModified();
+        ConfigTraceService.logPullEvent(dataId, group, tenant, requestIpApp, dbConfig.getLastModified(),
+                dbConfig.getPullEvent(), ConfigTraceService.PULL_TYPE_OK, delayed, clientIp, notify, "grpc");
         return response;
     }
-    
-    private static boolean isUseTag(CacheItem cacheItem, String tag) {
-        return StringUtils.isNotBlank(tag) && cacheItem.getConfigCacheTags() != null && cacheItem.getConfigCacheTags()
-                .containsKey(tag);
-    }
-    
+
 }

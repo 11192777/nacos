@@ -19,340 +19,222 @@ package com.alibaba.nacos.config.server.remote;
 import com.alibaba.nacos.api.config.remote.request.ConfigQueryRequest;
 import com.alibaba.nacos.api.config.remote.response.ConfigQueryResponse;
 import com.alibaba.nacos.api.remote.request.RequestMeta;
+import com.alibaba.nacos.api.remote.response.ResponseCode;
 import com.alibaba.nacos.common.utils.MD5Utils;
-import com.alibaba.nacos.config.server.model.CacheItem;
-import com.alibaba.nacos.config.server.model.ConfigCache;
-import com.alibaba.nacos.config.server.service.ConfigCacheService;
-import com.alibaba.nacos.config.server.service.dump.disk.ConfigDiskServiceFactory;
-import com.alibaba.nacos.config.server.service.dump.disk.ConfigRocksDbDiskService;
-import com.alibaba.nacos.config.server.utils.GroupKey2;
-import com.alibaba.nacos.config.server.utils.PropertyUtil;
+import com.alibaba.nacos.config.server.service.ConfigDbFallbackService;
 import com.alibaba.nacos.sys.env.EnvUtil;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
-import java.util.Arrays;
 
 import static com.alibaba.nacos.api.common.Constants.VIPSERVER_TAG;
 import static com.alibaba.nacos.api.config.remote.response.ConfigQueryResponse.CONFIG_NOT_FOUND;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.when;
 
+/**
+ * gRPC 读取链路不再访问本地缓存.
+ *
+ * <p>每次查询都通过 {@link ConfigDbFallbackService}
+ * 读取数据库。这与监听链路的 md5 解析方式保持一致，避免出现“数据库 md5 已变更，
+ * 读取结果却返回本地旧内容”的循环。
+ */
 @RunWith(MockitoJUnitRunner.class)
 public class ConfigQueryRequestHandlerTest {
-    
+
     private ConfigQueryRequestHandler configQueryRequestHandler;
-    
-    static MockedStatic<ConfigCacheService> configCacheServiceMockedStatic;
-    
-    static MockedStatic<PropertyUtil> propertyUtilMockedStatic;
-    
-    static MockedStatic<ConfigDiskServiceFactory> configDiskServiceFactoryMockedStatic;
-    
-    String dataId = "dataId" + System.currentTimeMillis();
-    
-    String group = "group" + System.currentTimeMillis();
-    
-    String tenant = "tenant" + System.currentTimeMillis();
-    
-    String content = "content" + System.currentTimeMillis();
-    
-    @After
-    public void after() {
-        configCacheServiceMockedStatic.close();
-        propertyUtilMockedStatic.close();
-        configDiskServiceFactoryMockedStatic.close();
-        EnvUtil.setEnvironment(null);
-    }
-    
+
+    private ConfigDbFallbackService configDbFallbackService;
+
+    private final String dataId = "dataId" + System.currentTimeMillis();
+
+    private final String group = "group" + System.currentTimeMillis();
+
+    private final String tenant = "tenant" + System.currentTimeMillis();
+
     @Before
     public void setUp() throws IOException {
         EnvUtil.setEnvironment(new StandardEnvironment());
-        configCacheServiceMockedStatic = Mockito.mockStatic(ConfigCacheService.class);
-        propertyUtilMockedStatic = Mockito.mockStatic(PropertyUtil.class);
-        configDiskServiceFactoryMockedStatic = Mockito.mockStatic(ConfigDiskServiceFactory.class);
         configQueryRequestHandler = new ConfigQueryRequestHandler();
-        final String groupKey = GroupKey2.getKey(dataId, group, "");
-        when(ConfigCacheService.tryConfigReadLock(groupKey)).thenReturn(1);
-        propertyUtilMockedStatic.when(PropertyUtil::getMaxContent).thenReturn(1024 * 1000);
-        
+        configDbFallbackService = Mockito.mock(ConfigDbFallbackService.class);
+        ReflectionTestUtils.setField(configQueryRequestHandler, "configDbFallbackService", configDbFallbackService);
     }
-    
-    /**
-     * get normal config from local disk.
-     *
-     * @throws Exception Exception.
-     */
-    @Test
-    public void testGetNormal() throws Exception {
-        
-        final String groupKey = GroupKey2.getKey(dataId, group, "");
-        String content = "content_from_notdirectreadÄãºÃ" + System.currentTimeMillis();
-        ConfigRocksDbDiskService configRocksDbDiskService = Mockito.mock(ConfigRocksDbDiskService.class);
-        when(ConfigDiskServiceFactory.getInstance()).thenReturn(configRocksDbDiskService);
-        
-        CacheItem cacheItem = new CacheItem(groupKey);
-        cacheItem.getConfigCache().setMd5Gbk(MD5Utils.md5Hex(content, "GBK"));
-        cacheItem.getConfigCache().setMd5Utf8(MD5Utils.md5Hex(content, "UTF-8"));
-        cacheItem.getConfigCache().setEncryptedDataKey("key_testGetNormal_NotDirectRead");
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(cacheItem);
-        
-        ConfigQueryRequest configQueryRequest = new ConfigQueryRequest();
-        configQueryRequest.setDataId(dataId);
-        configQueryRequest.setGroup(group);
-        RequestMeta requestMeta = new RequestMeta();
-        requestMeta.setClientIp("127.0.0.1");
-        
-        when(configRocksDbDiskService.getContent(eq(dataId), eq(group), eq(null))).thenReturn(content);
-        ConfigQueryResponse response = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        Assert.assertEquals(content, response.getContent());
-        Assert.assertEquals(MD5Utils.md5Hex(content, "UTF-8"), response.getMd5());
-        Assert.assertEquals("key_testGetNormal_NotDirectRead", response.getEncryptedDataKey());
-        
-        Assert.assertFalse(response.isBeta());
-        Assert.assertNull(response.getTag());
-        
-        Assert.assertEquals(content, response.getContent());
+
+    @After
+    public void after() {
+        EnvUtil.setEnvironment(null);
     }
-    
-    
-    /**
-     * get beta config from local disk.
-     *
-     * @throws Exception Exception.
-     */
-    @Test
-    public void testGetBeta() throws Exception {
-        
-        final String groupKey = GroupKey2.getKey(dataId, group, "");
-        ConfigRocksDbDiskService configRocksDbDiskService = Mockito.mock(ConfigRocksDbDiskService.class);
-        when(ConfigDiskServiceFactory.getInstance()).thenReturn(configRocksDbDiskService);
-        
-        CacheItem cacheItem = new CacheItem(groupKey);
-        cacheItem.initBetaCacheIfEmpty();
-        String content = "content_from_beta_notdirectreadÄãºÃ" + System.currentTimeMillis();
-        cacheItem.getConfigCacheBeta().setMd5Gbk(MD5Utils.md5Hex(content, "GBK"));
-        cacheItem.getConfigCacheBeta().setMd5Utf8(MD5Utils.md5Hex(content, "UTF-8"));
-        cacheItem.getConfigCacheBeta().setEncryptedDataKey("key_testGetBeta_NotDirectRead");
-        cacheItem.setBeta(true);
-        cacheItem.setIps4Beta(Arrays.asList("127.0.0.1"));
-        
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(cacheItem);
-        
-        ConfigQueryRequest configQueryRequest = new ConfigQueryRequest();
-        configQueryRequest.setDataId(dataId);
-        configQueryRequest.setGroup(group);
-        RequestMeta requestMeta = new RequestMeta();
-        requestMeta.setClientIp("127.0.0.1");
-        
-        when(configRocksDbDiskService.getBetaContent(eq(dataId), eq(group), eq(null))).thenReturn(content);
-        ConfigQueryResponse response = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        //check content&md5
-        Assert.assertEquals(content, response.getContent());
-        Assert.assertEquals(MD5Utils.md5Hex(content, "UTF-8"), response.getMd5());
-        //check flags.
-        Assert.assertTrue(response.isBeta());
-        Assert.assertNull(response.getTag());
-        
+
+    private ConfigQueryRequest buildRequest(String dataId, String group, String tenant, String tag, String autoTag) {
+        ConfigQueryRequest req = new ConfigQueryRequest();
+        req.setDataId(dataId);
+        req.setGroup(group);
+        if (tenant != null) {
+            req.setTenant(tenant);
+        }
+        if (tag != null) {
+            req.setTag(tag);
+        }
+        if (autoTag != null) {
+            req.putHeader(VIPSERVER_TAG, autoTag);
+        }
+        return req;
     }
-    
-    /**
-     * get tag config ,but not found.
-     *
-     * @throws Exception Exception.
-     */
+
+    private RequestMeta meta(String clientIp) {
+        RequestMeta m = new RequestMeta();
+        m.setClientIp(clientIp);
+        return m;
+    }
+
     @Test
-    public void testGetTagNotFound() throws Exception {
-        
-        final String groupKey = GroupKey2.getKey(dataId, group, "");
-        String content = "content_from_tag_withtagÄãºÃ" + System.currentTimeMillis();
-        ConfigRocksDbDiskService configRocksDbDiskService = Mockito.mock(ConfigRocksDbDiskService.class);
-        when(ConfigDiskServiceFactory.getInstance()).thenReturn(configRocksDbDiskService);
-        
-        CacheItem cacheItem = new CacheItem(groupKey);
-        cacheItem.getConfigCache().setMd5Gbk(MD5Utils.md5Hex(content, "GBK"));
-        cacheItem.getConfigCache().setMd5Utf8(MD5Utils.md5Hex(content, "UTF-8"));
-        cacheItem.getConfigCache().setEncryptedDataKey("key_testGetTag_NotFound");
-        
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(cacheItem);
-        
-        ConfigQueryRequest configQueryRequest = new ConfigQueryRequest();
-        configQueryRequest.setDataId(dataId);
-        configQueryRequest.setGroup(group);
+    public void testGetFormalFromDb() throws Exception {
+        String content = "formal-payload-" + System.currentTimeMillis();
+        ConfigDbFallbackService.DbConfig db = new ConfigDbFallbackService.DbConfig();
+        db.setContent(content);
+        db.setMd5(MD5Utils.md5Hex(content, "UTF-8"));
+        db.setType("yaml");
+        db.setEncryptedDataKey("formal-key");
+        db.setLastModified(System.currentTimeMillis());
+        Mockito.when(configDbFallbackService.findConfig(eq(dataId), eq(group), Mockito.any(), Mockito.any(),
+                Mockito.any(), anyString())).thenReturn(db);
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(buildRequest(dataId, group, null, null, null),
+                meta("127.0.0.1"));
+
+        Assert.assertEquals(ResponseCode.SUCCESS.getCode(), resp.getResultCode());
+        Assert.assertEquals(content, resp.getContent());
+        Assert.assertEquals(db.getMd5(), resp.getMd5());
+        Assert.assertEquals("yaml", resp.getContentType());
+        Assert.assertEquals("formal-key", resp.getEncryptedDataKey());
+        Assert.assertFalse(resp.isBeta());
+        Assert.assertNull(resp.getTag());
+    }
+
+    @Test
+    public void testGetBetaFromDb() throws Exception {
+        String content = "beta-payload";
+        ConfigDbFallbackService.DbConfig db = new ConfigDbFallbackService.DbConfig();
+        db.setContent(content);
+        db.setMd5(MD5Utils.md5Hex(content, "UTF-8"));
+        db.setBeta(true);
+        db.setLastModified(System.currentTimeMillis());
+        Mockito.when(configDbFallbackService.findConfig(eq(dataId), eq(group), Mockito.any(), Mockito.any(),
+                Mockito.any(), eq("127.0.0.1"))).thenReturn(db);
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(buildRequest(dataId, group, null, null, null),
+                meta("127.0.0.1"));
+
+        Assert.assertEquals(content, resp.getContent());
+        Assert.assertTrue(resp.isBeta());
+    }
+
+    @Test
+    public void testGetExplicitTagFromDb() throws Exception {
         String specificTag = "specific_tag";
-        configQueryRequest.setTag(specificTag);
+        String content = "tag-payload";
+        ConfigDbFallbackService.DbConfig db = new ConfigDbFallbackService.DbConfig();
+        db.setContent(content);
+        db.setMd5(MD5Utils.md5Hex(content, "UTF-8"));
+        db.setTag(specificTag);
+        db.setLastModified(System.currentTimeMillis());
+        Mockito.when(configDbFallbackService.findConfig(eq(dataId), eq(group), Mockito.any(), eq(specificTag),
+                Mockito.any(), anyString())).thenReturn(db);
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(
+                buildRequest(dataId, group, null, specificTag, null), meta("127.0.0.1"));
+
+        Assert.assertEquals(content, resp.getContent());
+        Assert.assertEquals(specificTag, resp.getTag());
+    }
+
+    @Test
+    public void testGetExplicitTagNotFoundReturns404WithTagPreserved() throws Exception {
+        String specificTag = "specific_tag";
         String autoTag = "auto_tag111";
-        configQueryRequest.putHeader(VIPSERVER_TAG, autoTag);
-        RequestMeta requestMeta = new RequestMeta();
-        requestMeta.setClientIp("127.0.0.1");
-        
-        ConfigQueryResponse response = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        
-        //check content&md5
-        Assert.assertNull(response.getContent());
-        Assert.assertNull(response.getMd5());
-        Assert.assertEquals(response.getErrorCode(), CONFIG_NOT_FOUND);
-        Assert.assertNull(response.getEncryptedDataKey());
-        
-        //check flags.
-        Assert.assertFalse(response.isBeta());
-        Assert.assertEquals(response.getTag(), specificTag);
-        
+        Mockito.when(configDbFallbackService.findConfig(eq(dataId), eq(group), Mockito.any(), eq(specificTag),
+                eq(autoTag), anyString())).thenReturn(null);
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(
+                buildRequest(dataId, group, null, specificTag, autoTag), meta("127.0.0.1"));
+
+        Assert.assertNull(resp.getContent());
+        Assert.assertEquals(CONFIG_NOT_FOUND, resp.getErrorCode());
+        Assert.assertEquals("explicit tag must remain on the NOT_FOUND response", specificTag, resp.getTag());
     }
-    
+
+    @Test
+    public void testGetAutoTagFromDb() throws Exception {
+        String autoTag = "gray";
+        String content = "auto-tag-payload";
+        ConfigDbFallbackService.DbConfig db = new ConfigDbFallbackService.DbConfig();
+        db.setContent(content);
+        db.setMd5(MD5Utils.md5Hex(content, "UTF-8"));
+        db.setTag(autoTag);
+        db.setLastModified(System.currentTimeMillis());
+        Mockito.when(configDbFallbackService.findConfig(eq(dataId), eq(group), Mockito.any(), Mockito.any(),
+                eq(autoTag), anyString())).thenReturn(db);
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(buildRequest(dataId, group, null, null, autoTag),
+                meta("127.0.0.1"));
+
+        Assert.assertEquals(content, resp.getContent());
+        Assert.assertEquals(autoTag, resp.getTag());
+    }
+
+    @Test
+    public void testGetConfigNotExist() throws Exception {
+        Mockito.when(configDbFallbackService.findConfig(any(), any(), any(), any(), any(), any())).thenReturn(null);
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(buildRequest(dataId, group, tenant, null, null),
+                meta("127.0.0.1"));
+
+        Assert.assertEquals(CONFIG_NOT_FOUND, resp.getErrorCode());
+        Assert.assertNull(resp.getContent());
+        Assert.assertNull(resp.getMd5());
+        Assert.assertFalse(resp.isBeta());
+        Assert.assertNull(resp.getTag());
+    }
+
     /**
-     * get tag config from local disk.
-     *
-     * @throws Exception Exception.
+     * 数据库查询异常时，处理器必须返回 FAIL，不能静默降级为 NOT_FOUND.
+     * 否则客户端可能用错误的“配置不存在”结果覆盖本地快照。
      */
     @Test
-    public void testGetTagWithTag() throws Exception {
-        
-        final String groupKey = GroupKey2.getKey(dataId, group, "");
-        String content = "content_from_tag_notdirectreadÄãºÃ" + System.currentTimeMillis();
-        ConfigRocksDbDiskService configRocksDbDiskService = Mockito.mock(ConfigRocksDbDiskService.class);
-        when(ConfigDiskServiceFactory.getInstance()).thenReturn(configRocksDbDiskService);
-        
-        CacheItem cacheItem = new CacheItem(groupKey);
-        cacheItem.getConfigCache().setMd5Gbk(MD5Utils.md5Hex(content, "GBK"));
-        cacheItem.getConfigCache().setMd5Utf8(MD5Utils.md5Hex(content, "UTF-8"));
-        cacheItem.getConfigCache().setEncryptedDataKey("key_formal");
-        
-        ConfigCache configCacheTag = new ConfigCache();
-        String tagContent = "content_from_specific_tag_directreadÄãºÃ" + System.currentTimeMillis();
-        configCacheTag.setMd5Gbk(MD5Utils.md5Hex(tagContent, "GBK"));
-        configCacheTag.setMd5Utf8(MD5Utils.md5Hex(tagContent, "UTF-8"));
-        configCacheTag.setEncryptedDataKey("key_testGetTag_NotDirectRead");
-        cacheItem.initConfigTagsIfEmpty();
-        //specific tag to get
-        String specificTag = "specific_tag";
-        //just for compare.
-        cacheItem.getConfigCacheTags().put(specificTag, configCacheTag);
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(cacheItem);
-        
-        ConfigQueryRequest configQueryRequest = new ConfigQueryRequest();
-        configQueryRequest.setDataId(dataId);
-        configQueryRequest.setGroup(group);
-        configQueryRequest.setTag(specificTag);
-        String autoTag = "auto_tag";
-        configQueryRequest.putHeader(VIPSERVER_TAG, autoTag);
-        RequestMeta requestMeta = new RequestMeta();
-        requestMeta.setClientIp("127.0.0.1");
-        
-        //mock disk read.
-        when(configRocksDbDiskService.getTagContent(eq(dataId), eq(group), eq(null), eq(specificTag))).thenReturn(
-                tagContent);
-        ConfigQueryResponse response = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        
-        //check content&md5
-        Assert.assertEquals(tagContent, response.getContent());
-        Assert.assertEquals(MD5Utils.md5Hex(tagContent, "UTF-8"), response.getMd5());
-        Assert.assertEquals("key_testGetTag_NotDirectRead", response.getEncryptedDataKey());
-        //check flags.
-        Assert.assertFalse(response.isBeta());
-        Assert.assertEquals(response.getTag(), specificTag);
-        
+    public void testDbExceptionPropagatesAsFail() throws Exception {
+        Mockito.when(configDbFallbackService.findConfig(any(), any(), any(), any(), any(), any()))
+                .thenThrow(new RuntimeException("db down"));
+
+        ConfigQueryResponse resp = configQueryRequestHandler.handle(buildRequest(dataId, group, tenant, null, null),
+                meta("127.0.0.1"));
+
+        Assert.assertEquals(ResponseCode.FAIL.getCode(), resp.getResultCode());
+        Assert.assertNotEquals("数据库异常不能返回 config not found", CONFIG_NOT_FOUND,
+                resp.getErrorCode());
     }
-    
+
     /**
-     * get tao config of auto tag matchd from local disk.
+     * 读取链路必须始终走数据库.
+     * 这样才能与监听链路的 md5 视图保持一致。
      *
-     * @throws Exception Exception.
+     * <p>这里刻意不构造本地缓存，因为新实现的读取链路根本不会访问
+     * ConfigCacheService；测试关注的是处理器是否委托数据库查询服务。
      */
     @Test
-    public void testGetTagAutoTag() throws Exception {
-        
-        final String groupKey = GroupKey2.getKey(dataId, group, "");
-        String content = "content_from_tag_notdirectreadÄãºÃ" + System.currentTimeMillis();
-        ConfigRocksDbDiskService configRocksDbDiskService = Mockito.mock(ConfigRocksDbDiskService.class);
-        when(ConfigDiskServiceFactory.getInstance()).thenReturn(configRocksDbDiskService);
-        
-        CacheItem cacheItem = new CacheItem(groupKey);
-        cacheItem.getConfigCache().setMd5Gbk(MD5Utils.md5Hex(content, "GBK"));
-        cacheItem.getConfigCache().setMd5Utf8(MD5Utils.md5Hex(content, "UTF-8"));
-        ConfigCache configCacheTag = new ConfigCache();
-        String tagContent = "content_from_specific_tag_directreadÄãºÃ" + System.currentTimeMillis();
-        configCacheTag.setMd5Gbk(MD5Utils.md5Hex(tagContent, "GBK"));
-        configCacheTag.setMd5Utf8(MD5Utils.md5Hex(tagContent, "UTF-8"));
-        configCacheTag.setEncryptedDataKey("key_testGetTag_AutoTag_NotDirectRead");
-        cacheItem.initConfigTagsIfEmpty();
-        String autoTag = "auto_tag";
-        cacheItem.getConfigCacheTags().put(autoTag, configCacheTag);
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(cacheItem);
-        
-        ConfigQueryRequest configQueryRequest = new ConfigQueryRequest();
-        configQueryRequest.setDataId(dataId);
-        configQueryRequest.setGroup(group);
-        configQueryRequest.putHeader(VIPSERVER_TAG, autoTag);
-        RequestMeta requestMeta = new RequestMeta();
-        requestMeta.setClientIp("127.0.0.1");
-        
-        //mock disk read.
-        when(configRocksDbDiskService.getTagContent(eq(dataId), eq(group), eq(null), eq(autoTag))).thenReturn(
-                tagContent);
-        ConfigQueryResponse response = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        
-        //check content&md5
-        Assert.assertEquals(tagContent, response.getContent());
-        Assert.assertEquals(MD5Utils.md5Hex(tagContent, "UTF-8"), response.getMd5());
-        Assert.assertEquals("key_testGetTag_AutoTag_NotDirectRead", response.getEncryptedDataKey());
-        
-        //check flags.
-        Assert.assertFalse(response.isBeta());
-        Assert.assertEquals(response.getTag(), autoTag);
-        
+    public void testReadAlwaysGoesThroughDbFallback() throws Exception {
+        Mockito.when(configDbFallbackService.findConfig(any(), any(), any(), any(), any(), any())).thenReturn(null);
+
+        configQueryRequestHandler.handle(buildRequest(dataId, group, tenant, null, null), meta("127.0.0.1"));
+
+        Mockito.verify(configDbFallbackService, Mockito.times(1)).findConfig(any(), any(), any(), any(), any(), any());
     }
-    
-    /**
-     * get normal config from local disk.
-     *
-     * @throws Exception Exception.
-     */
-    @Test
-    public void testGetConfigNotExistAndConflict() throws Exception {
-        
-        String dataId = "dataId" + System.currentTimeMillis();
-        String group = "group" + System.currentTimeMillis();
-        String tenant = "tenant" + System.currentTimeMillis();
-        //test config not exist
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.tryConfigReadLock(GroupKey2.getKey(dataId, group, tenant))).thenReturn(0);
-        final String groupKey = GroupKey2.getKey(dataId, group, tenant);
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(null);
-        
-        ConfigQueryRequest configQueryRequest = new ConfigQueryRequest();
-        configQueryRequest.setDataId(dataId);
-        configQueryRequest.setGroup(group);
-        configQueryRequest.setTenant(tenant);
-        RequestMeta requestMeta = new RequestMeta();
-        requestMeta.setClientIp("127.0.0.1");
-        
-        ConfigQueryResponse response = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        Assert.assertEquals(CONFIG_NOT_FOUND, response.getErrorCode());
-        Assert.assertEquals(null, response.getContent());
-        Assert.assertEquals(null, response.getMd5());
-        Assert.assertFalse(response.isBeta());
-        Assert.assertNull(response.getTag());
-        
-        //test config conflict
-        when(ConfigCacheService.getContentCache(eq(groupKey))).thenReturn(new CacheItem(groupKey));
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.tryConfigReadLock(GroupKey2.getKey(dataId, group, tenant))).thenReturn(-1);
-        ConfigQueryResponse responseConflict = configQueryRequestHandler.handle(configQueryRequest, requestMeta);
-        Assert.assertEquals(ConfigQueryResponse.CONFIG_QUERY_CONFLICT, responseConflict.getErrorCode());
-        Assert.assertEquals(null, responseConflict.getContent());
-        Assert.assertEquals(null, responseConflict.getMd5());
-        Assert.assertFalse(responseConflict.isBeta());
-        Assert.assertNull(responseConflict.getTag());
-        
-    }
-    
 }

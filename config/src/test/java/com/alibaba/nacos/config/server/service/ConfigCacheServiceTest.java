@@ -16,9 +16,13 @@
 
 package com.alibaba.nacos.config.server.service;
 
+import com.alibaba.nacos.common.notify.Event;
+import com.alibaba.nacos.common.notify.NotifyCenter;
+import com.alibaba.nacos.common.notify.listener.Subscriber;
 import com.alibaba.nacos.common.utils.MD5Utils;
 import com.alibaba.nacos.config.server.model.CacheItem;
 import com.alibaba.nacos.config.server.model.ConfigCache;
+import com.alibaba.nacos.config.server.model.event.LocalDataChangeEvent;
 import com.alibaba.nacos.config.server.service.dump.disk.ConfigDiskService;
 import com.alibaba.nacos.config.server.service.dump.disk.ConfigDiskServiceFactory;
 import com.alibaba.nacos.config.server.utils.GroupKey2;
@@ -42,6 +46,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -355,5 +360,67 @@ public class ConfigCacheServiceTest {
         when2.thenReturn(true);
         int readLockSuccessAfterRetry = ConfigCacheService.tryConfigReadLock(groupKey);
         Assert.assertEquals(1, readLockSuccessAfterRetry);
+    }
+
+    /**
+     * 当 {@link ConfigCacheService#removeBeta} 处理没有本地缓存的 groupKey 时.
+     *
+     * <p>发布的事件必须保持 beta 语义。这样 beta 感知的长轮询监听方可以自行检查，
+     * 不会被误导为正式配置发生了变更。
+     */
+    @Test
+    public void testRemoveBetaPublishesBetaEventWhenLocalCacheAbsent() throws InterruptedException {
+        String dataId = "dataId-remove-beta-no-cache-" + System.nanoTime();
+        String group = "group-h1";
+        String tenant = "tenant-h1";
+        final String groupKey = GroupKey2.getKey(dataId, group, tenant);
+
+        Assert.assertNull(ConfigCacheService.getContentCache(groupKey));
+
+        final AtomicReference<LocalDataChangeEvent> received = new AtomicReference<>();
+        Subscriber subscriber = new RecordingSubscriber(groupKey, received);
+        NotifyCenter.registerToPublisher(LocalDataChangeEvent.class, 16);
+        NotifyCenter.registerSubscriber(subscriber);
+        try {
+            boolean removed = ConfigCacheService.removeBeta(dataId, group, tenant);
+            Assert.assertTrue(removed);
+            long deadline = System.currentTimeMillis() + 2000;
+            while (received.get() == null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20);
+            }
+            LocalDataChangeEvent event = received.get();
+            Assert.assertNotNull("本地缓存不存在时 removeBeta 也必须发布 LocalDataChangeEvent", event);
+            Assert.assertTrue("removeBeta 必须发布 beta 类型事件，避免误导非 beta 客户端",
+                    event.isBeta);
+        } finally {
+            NotifyCenter.deregisterSubscriber(subscriber);
+        }
+    }
+
+    /**
+     * 记录第一个匹配的 {@link LocalDataChangeEvent}，供 removeBeta 回归测试使用.
+     */
+    private static final class RecordingSubscriber extends Subscriber<LocalDataChangeEvent> {
+
+        private final String groupKey;
+
+        private final AtomicReference<LocalDataChangeEvent> sink;
+
+        RecordingSubscriber(String groupKey, AtomicReference<LocalDataChangeEvent> sink) {
+            this.groupKey = groupKey;
+            this.sink = sink;
+        }
+
+        @Override
+        public void onEvent(LocalDataChangeEvent event) {
+            if (groupKey.equals(event.groupKey)) {
+                sink.compareAndSet(null, event);
+            }
+        }
+
+        @Override
+        public Class<? extends Event> subscribeType() {
+            return LocalDataChangeEvent.class;
+        }
     }
 }

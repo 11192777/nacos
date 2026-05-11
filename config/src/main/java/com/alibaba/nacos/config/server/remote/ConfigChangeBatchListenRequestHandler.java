@@ -22,7 +22,7 @@ import com.alibaba.nacos.api.config.remote.response.ConfigChangeBatchListenRespo
 import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.api.remote.request.RequestMeta;
 import com.alibaba.nacos.auth.annotation.Secured;
-import com.alibaba.nacos.config.server.service.ConfigCacheService;
+import com.alibaba.nacos.config.server.service.ConfigDbFallbackService;
 import com.alibaba.nacos.config.server.utils.GroupKey2;
 import com.alibaba.nacos.core.paramcheck.ExtractorManager;
 import com.alibaba.nacos.core.paramcheck.impl.ConfigBatchListenRequestParamExtractor;
@@ -43,10 +43,17 @@ import org.springframework.stereotype.Component;
 @Component
 public class ConfigChangeBatchListenRequestHandler
         extends RequestHandler<ConfigBatchListenRequest, ConfigChangeBatchListenResponse> {
-    
+
     @Autowired
     private ConfigChangeListenContext configChangeListenContext;
-    
+
+    /**
+     * 监听比较每次都查询数据库，避免本地缓存缺失 beta/tag 时误判客户端状态.
+     * 该依赖是必需的，服务启动时会注册为 {@code @Service}。
+     */
+    @Autowired
+    private ConfigDbFallbackService configDbFallbackService;
+
     @Override
     @TpsControl(pointName = "ConfigListen")
     @Secured(action = ActionTypes.READ, signType = SignType.CONFIG)
@@ -55,19 +62,22 @@ public class ConfigChangeBatchListenRequestHandler
             throws NacosException {
         String connectionId = StringPool.get(meta.getConnectionId());
         String tag = configChangeListenRequest.getHeader(Constants.VIPSERVER_TAG);
-        
+
         ConfigChangeBatchListenResponse configChangeBatchListenResponse = new ConfigChangeBatchListenResponse();
         for (ConfigBatchListenRequest.ConfigListenContext listenContext : configChangeListenRequest
                 .getConfigListenContexts()) {
             String groupKey = GroupKey2
                     .getKey(listenContext.getDataId(), listenContext.getGroup(), listenContext.getTenant());
             groupKey = StringPool.get(groupKey);
-            
+
             String md5 = StringPool.get(listenContext.getMd5());
-            
+
             if (configChangeListenRequest.isListen()) {
                 configChangeListenContext.addListen(groupKey, md5, connectionId);
-                boolean isUptoDate = ConfigCacheService.isUptodate(groupKey, md5, meta.getClientIp(), tag);
+                // 每次监听比较都查询数据库，确保 beta、tag 和正式配置的 md5 视图
+                // 与读取链路一致。这里不能再走本地缓存，否则本地只有正式配置时，
+                // beta/auto-tag 客户端会出现监听视图和读取视图不一致。
+                boolean isUptoDate = configDbFallbackService.isUptodate(groupKey, md5, meta.getClientIp(), tag);
                 if (!isUptoDate) {
                     configChangeBatchListenResponse.addChangeConfig(listenContext.getDataId(), listenContext.getGroup(),
                             listenContext.getTenant());
@@ -76,9 +86,9 @@ public class ConfigChangeBatchListenRequestHandler
                 configChangeListenContext.removeListen(groupKey, connectionId);
             }
         }
-        
+
         return configChangeBatchListenResponse;
-        
+
     }
-    
+
 }

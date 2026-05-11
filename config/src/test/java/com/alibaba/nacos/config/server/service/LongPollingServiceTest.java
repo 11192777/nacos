@@ -35,6 +35,9 @@ import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.Collections;
 
 import javax.servlet.AsyncContext;
 import javax.servlet.http.HttpServletRequest;
@@ -47,7 +50,6 @@ import java.util.Map;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 
@@ -69,10 +71,18 @@ public class LongPollingServiceTest {
     ConnectionControlManager connectionControlManager;
     
     MockedStatic<SwitchService> switchServiceMockedStatic;
-    
+
+    ConfigDbFallbackService configDbFallbackService;
+
     @Before
     public void before() {
         longPollingService = new LongPollingService();
+        // 注入数据库查询 mock，默认返回“无变更”，避免长轮询挂起路径缺少必需依赖。
+        // 需要特定变更结果的测试会单独覆盖该 stub。
+        configDbFallbackService = Mockito.mock(ConfigDbFallbackService.class);
+        Mockito.when(configDbFallbackService.compareMd5(Mockito.anyString(), Mockito.any(), Mockito.anyMap()))
+                .thenReturn(Collections.emptyList());
+        ReflectionTestUtils.setField(longPollingService, "configDbFallbackService", configDbFallbackService);
         switchServiceMockedStatic = Mockito.mockStatic(SwitchService.class);
         configCacheServiceMockedStatic = Mockito.mockStatic(ConfigCacheService.class);
         configExecutorMocked = Mockito.mockStatic(ConfigExecutor.class);
@@ -80,7 +90,7 @@ public class LongPollingServiceTest {
         connectionControlManagerMockedStatic.when(() -> ControlManagerCenter.getInstance())
                 .thenReturn(controlManagerCenter);
         Mockito.when(controlManagerCenter.getConnectionControlManager()).thenReturn(connectionControlManager);
-        
+
     }
     
     @After
@@ -114,23 +124,21 @@ public class LongPollingServiceTest {
         String clientIp = "192.168.0.1";
         Mockito.when(httpServletRequest.getHeader(eq("X-Forwarded-For"))).thenReturn(clientIp);
         
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(eq(groupKeyNotEquals), eq(md5NotEquals1), eq(clientIp), eq(null)))
-                .thenReturn(false);
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(eq(groupKeyEquals), eq(md5Equals0), eq(clientIp), eq(null)))
-                .thenReturn(true);
+        // md5 比较已经统一走 ConfigDbFallbackService，因此这里直接 stub
+        // 期望返回的“已变更” groupKey。
+        Mockito.when(configDbFallbackService.compareMd5(eq(clientIp), Mockito.any(), eq(clientMd5Map)))
+                .thenReturn(Arrays.asList(groupKeyNotEquals));
         HttpServletResponse httpServletResponse = Mockito.mock(HttpServletResponse.class);
         PrintWriter printWriter = Mockito.mock(PrintWriter.class);
         Mockito.when(httpServletResponse.getWriter()).thenReturn(printWriter);
         int propSize = 3;
         longPollingService.addLongPollingClient(httpServletRequest, httpServletResponse, clientMd5Map, propSize);
-        
+
         String responseString = MD5Util.compareMd5ResultString(Arrays.asList(groupKeyNotEquals));
         //expect print not equals group
         Mockito.verify(printWriter, times(1)).println(eq(responseString));
         Mockito.verify(httpServletResponse, times(1)).setStatus(eq(HttpServletResponse.SC_OK));
-        
+
     }
     
     @Test
@@ -184,12 +192,7 @@ public class LongPollingServiceTest {
         String clientIp = "192.168.0.1";
         Mockito.when(httpServletRequest.getHeader(eq("X-Forwarded-For"))).thenReturn(clientIp);
         Mockito.when(httpServletRequest.startAsync()).thenReturn(Mockito.mock(AsyncContext.class));
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(eq(groupKeyNotEquals), eq(md5NotEquals1), eq(clientIp), eq(null)))
-                .thenReturn(true);
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(eq(groupKeyEquals), eq(md5Equals0), eq(clientIp), eq(null)))
-                .thenReturn(true);
+        // 所有 md5 匹配时，compareMd5 返回空列表，使用 before() 中的默认 stub。
         int propSize = 3;
         HttpServletResponse httpServletResponse = Mockito.mock(HttpServletResponse.class);
         longPollingService.addLongPollingClient(httpServletRequest, httpServletResponse, clientMd5Map, propSize);
@@ -232,11 +235,10 @@ public class LongPollingServiceTest {
         Mockito.when(asyncContext.getRequest()).thenReturn(httpServletRequest);
         Mockito.when(asyncContext.getResponse()).thenReturn(httpServletResponse);
         
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(anyString(), anyString(), anyString(), eq(null))).thenReturn(true);
-        
+        // compareMd5 返回空列表时，请求会进入挂起状态，随后等待本测试发布的事件唤醒。
+
         longPollingService.addLongPollingClient(httpServletRequest, httpServletResponse, clientMd5Map, 3);
-        
+
         //test getSubscribleInfo by groupKey
         SampleResult subscribleInfo = longPollingService.getCollectSubscribleInfo(dataIdChanged, group, tenant);
         Map<String, String> lisentersGroupkeyStatus = subscribleInfo.getLisentersGroupkeyStatus();
@@ -287,11 +289,10 @@ public class LongPollingServiceTest {
         Mockito.when(httpServletRequest.startAsync()).thenReturn(asyncContext);
         Mockito.when(asyncContext.getRequest()).thenReturn(httpServletRequest);
         
-        configCacheServiceMockedStatic.when(
-                () -> ConfigCacheService.isUptodate(anyString(), anyString(), anyString(), eq(null))).thenReturn(true);
+        // compareMd5 返回空列表时，请求会进入挂起状态，随后由超时任务返回。
         HttpServletResponse httpServletResponse = Mockito.mock(HttpServletResponse.class);
         longPollingService.addLongPollingClient(httpServletRequest, httpServletResponse, clientMd5Map, 3);
-        
+
         //wait time out condition arrived.
         Thread.sleep(1200L);
         //expect print not equals group
